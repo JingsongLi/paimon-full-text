@@ -134,6 +134,87 @@ fn unscored_filter_matches_row_evaluation() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn assert_same_filter_reads(
+    reader: &FullTextIndexReader<SliceReader>,
+    unique: &str,
+    repeated: &str,
+) -> anyhow::Result<()> {
+    let filter = |query: &str| -> anyhow::Result<_> {
+        let before = reader.read_metrics();
+        let rows = reader.filter(query)?;
+        let after = reader.read_metrics();
+        // Small postings are served from the block cache. Count those reads too.
+        let reads =
+            (after.pread_ranges - before.pread_ranges) + (after.cache_hits - before.cache_hits);
+        Ok((rows, reads))
+    };
+    reader.filter(unique)?;
+    let (rows, reads) = filter(unique)?;
+    let (repeated_rows, repeated_reads) = filter(repeated)?;
+    assert!(!rows.is_empty());
+    assert_eq!(repeated_rows, rows, "{repeated}");
+    assert_eq!(repeated_reads, reads, "{repeated}");
+    Ok(())
+}
+
+#[test]
+fn filter_reads_each_analyzed_term_once() -> anyhow::Result<()> {
+    let reader = FullTextIndexReader::open(SliceReader::new(build_index()?))?;
+    let nested = |terms| {
+        serde_json::json!({"boolean": {"must": [
+            {"multi_match": {"query": terms, "columns": ["text"]}}
+        ]}})
+        .to_string()
+    };
+    let unique = "paimon search";
+    let repeated = "paimon search PAIMON searches";
+    for (single, duplicates) in [
+        (
+            match_query_without_column(unique),
+            match_query_without_column(repeated),
+        ),
+        (
+            match_query_and(unique, "text"),
+            match_query_and(repeated, "text"),
+        ),
+        (nested(unique), nested(repeated)),
+    ] {
+        assert_same_filter_reads(&reader, &single, &duplicates)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn filter_deduplicates_ngrams() -> anyhow::Result<()> {
+    let config = FullTextIndexConfig::new().tokenizer(TokenizerConfig {
+        tokenizer: TokenizerKind::Ngram,
+        ..TokenizerConfig::default()
+    });
+    let mut writer = FullTextIndexWriter::new(config)?;
+    // A term present in every document can skip the posting list entirely.
+    writer.add_document(1, "000")?;
+    writer.add_document(2, "other")?;
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes))?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+    assert_same_filter_reads(
+        &reader,
+        &match_query_without_column("000"),
+        &match_query_without_column(&"0".repeat(32)),
+    )
+}
+
+#[test]
+fn search_keeps_repeated_term_scores_and_phrase_positions() -> anyhow::Result<()> {
+    let reader = FullTextIndexReader::open(SliceReader::new(build_index()?))?;
+    let single = reader.search(match_query_without_column("paimon"), 10)?;
+    let repeated = reader.search(match_query_without_column("paimon PAIMON"), 10)?;
+    assert_eq!(single.row_ids, repeated.row_ids);
+    assert_eq!(repeated.scores[0], 2.0 * single.scores[0]);
+    assert_search_and_filter(&reader, &phrase_query("paimon paimon", "text"), &[])?;
+    Ok(())
+}
+
 #[test]
 fn row_match_respects_the_postings_token_byte_limit() -> anyhow::Result<()> {
     use tantivy::tokenizer::MAX_TOKEN_LEN;

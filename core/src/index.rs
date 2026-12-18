@@ -335,7 +335,7 @@ impl<R: SeekRead + 'static> FullTextIndexReader<R> {
         let searcher = self.searcher()?;
         let config = &self.metadata.config;
         let spec = QuerySpec::from_json(query)?;
-        let query = build_query(&self.index, config, &spec)?;
+        let query = build_query(&self.index, config, &spec, QueryMode::Filter)?;
         // Tantivy 0.26's phrase_exists ignores slop consumed by earlier terms.
         // Use its phrase-counting path for slop, still collecting only doc IDs.
         let scoring = if spec.needs_phrase_count() {
@@ -384,7 +384,12 @@ impl<R: SeekRead + 'static> FullTextIndexReader<R> {
         }
         let searcher = self.searcher()?;
         let query = QuerySpec::from_json(query.as_ref())?;
-        let tantivy_query = build_query(&self.index, &self.metadata.config, &query)?;
+        let tantivy_query = build_query(
+            &self.index,
+            &self.metadata.config,
+            &query,
+            QueryMode::Search,
+        )?;
         let top_docs = if let Some(filter) = filter {
             let row_id_field = self.metadata.config.row_id_field.clone();
             let collector = FilterCollector::new(
@@ -644,11 +649,19 @@ fn collect_index_files(path: &Path) -> Result<Vec<IndexFile>> {
     Ok(files)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryMode {
+    Search,
+    Filter,
+}
+
 fn build_query(
     index: &Index,
     config: &FullTextIndexConfig,
     query: &QuerySpec,
+    mode: QueryMode,
 ) -> Result<Box<dyn Query>> {
+    let build_child = |child| build_query(index, config, child, mode);
     match query {
         QuerySpec::Match {
             column,
@@ -661,6 +674,7 @@ fn build_query(
         } => {
             validate_match_options(*fuzziness, *max_expansions, *prefix_length)?;
             let fields = resolve_match_fields(index, config, column.as_deref())?;
+            let tokens = analyze_terms(index, config, terms, mode)?;
             let mut children = Vec::with_capacity(fields.len());
             let options = FieldMatchOptions {
                 operator: *operator,
@@ -672,7 +686,7 @@ fn build_query(
             for field in fields {
                 children.push((
                     Occur::Should,
-                    build_field_match_query(index, config, field, terms, options)?,
+                    build_field_match_query(field, &tokens, options)?,
                 ));
             }
             if children.len() == 1 {
@@ -697,6 +711,7 @@ fn build_query(
                 *max_expansions,
                 *prefix_length,
             )?;
+            let tokens = analyze_terms(index, config, terms, mode)?;
             let mut children = Vec::with_capacity(columns.len());
             for (idx, column) in columns.iter().enumerate() {
                 let boost = boosts.get(idx).copied().unwrap_or(1.0);
@@ -710,7 +725,7 @@ fn build_query(
                 };
                 children.push((
                     Occur::Should,
-                    build_field_match_query(index, config, field, terms, options)?,
+                    build_field_match_query(field, &tokens, options)?,
                 ));
             }
             Ok(Box::new(BooleanQuery::new(children)))
@@ -761,13 +776,13 @@ fn build_query(
             let mut children =
                 Vec::with_capacity(should.len() + must.len() + must_not.len() + queries.len());
             for child in should {
-                children.push((Occur::Should, build_query(index, config, child)?));
+                children.push((Occur::Should, build_child(child)?));
             }
             for child in must {
-                children.push((Occur::Must, build_query(index, config, child)?));
+                children.push((Occur::Must, build_child(child)?));
             }
             for child in must_not {
-                children.push((Occur::MustNot, build_query(index, config, child)?));
+                children.push((Occur::MustNot, build_child(child)?));
             }
             for (occur, child) in queries {
                 let occur = match occur {
@@ -775,7 +790,7 @@ fn build_query(
                     BooleanOccur::Must => Occur::Must,
                     BooleanOccur::MustNot => Occur::MustNot,
                 };
-                children.push((occur, build_query(index, config, child)?));
+                children.push((occur, build_child(child)?));
             }
             Ok(Box::new(BooleanQuery::new(children)))
         }
@@ -786,8 +801,8 @@ fn build_query(
         } => {
             validate_negative_boost(*negative_boost)?;
             Ok(Box::new(DemoteQuery::new(
-                build_query(index, config, positive)?,
-                build_query(index, config, negative)?,
+                build_child(positive)?,
+                build_child(negative)?,
                 *negative_boost,
             )))
         }
@@ -905,14 +920,11 @@ struct FieldMatchOptions {
 }
 
 fn build_field_match_query(
-    index: &Index,
-    config: &FullTextIndexConfig,
     field: tantivy::schema::Field,
-    terms: &str,
+    tokens: &[String],
     options: FieldMatchOptions,
 ) -> Result<Box<dyn Query>> {
     validate_boost(options.boost)?;
-    let tokens = analyze_terms(index, config, terms)?;
     let mut query = if tokens.is_empty() {
         Box::new(EmptyQuery) as Box<dyn Query>
     } else if tokens.len() == 1 {
@@ -934,7 +946,7 @@ fn build_field_match_query(
                 occur,
                 build_token_query(
                     field,
-                    &token,
+                    token,
                     options.fuzziness,
                     options.max_expansions,
                     options.prefix_length,
@@ -949,7 +961,12 @@ fn build_field_match_query(
     Ok(query)
 }
 
-fn analyze_terms(index: &Index, config: &FullTextIndexConfig, terms: &str) -> Result<Vec<String>> {
+fn analyze_terms(
+    index: &Index,
+    config: &FullTextIndexConfig,
+    terms: &str,
+    mode: QueryMode,
+) -> Result<Vec<String>> {
     let tokenizer_name = tokenizer_name(&config.tokenizer);
     let mut analyzer = index.tokenizers().get(tokenizer_name).ok_or_else(|| {
         FtIndexError::InvalidQuery(format!("tokenizer '{tokenizer_name}' is not registered"))
@@ -958,6 +975,12 @@ fn analyze_terms(index: &Index, config: &FullTextIndexConfig, terms: &str) -> Re
     for_each_query_term(&mut analyzer, &config.tokenizer, terms, |term| {
         tokens.push(term)
     });
+    // Repeated terms contribute to search scores, but an AND/OR filter only
+    // needs to read each posting list once. Phrase queries use their own parser.
+    if mode == QueryMode::Filter {
+        tokens.sort_unstable();
+        tokens.dedup();
+    }
     Ok(tokens)
 }
 
