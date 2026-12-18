@@ -286,24 +286,6 @@ fn tokenizer_config(options: &str) -> Result<TokenizerConfig, String> {
     TokenizerConfig::from_options(&options).map_err(|e| e.to_string())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_org_apache_paimon_index_fulltext_FullTextNative_hasCompatibleTokenizer(
-    mut env: JNIEnv,
-    _class: JClass,
-    reader_ptr: jlong,
-    options: JString,
-) -> jboolean {
-    let result: Result<bool, String> = (|| {
-        let reader = handle_ref::<ReaderHandle>(reader_ptr, "reader")?;
-        let options: String = env.get_string(&options).map_err(|e| e.to_string())?.into();
-        let expected = tokenizer_config(&options)?;
-        Ok(reader.inner.has_compatible_tokenizer(&expected))
-    })();
-    result
-        .map(u8::from)
-        .unwrap_or_else(|e| throw_and_return(&mut env, &e, 0))
-}
-
 struct CachedMatcher {
     options: String,
     query: String,

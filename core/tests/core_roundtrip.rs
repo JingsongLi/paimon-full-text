@@ -855,45 +855,6 @@ fn jieba_tokenizer_supports_chinese_phrase_queries() -> anyhow::Result<()> {
 }
 
 #[test]
-fn term_compatibility_checks_active_tokenizer_settings() -> anyhow::Result<()> {
-    let config = FullTextIndexConfig::new().tokenizer(TokenizerConfig {
-        stop_words: vec!["red".into(), "blue".into()],
-        ..TokenizerConfig::default()
-    });
-    let reader = FullTextIndexReader::open(SliceReader::new(build_index_with_config(config)?))?;
-    let mut expected = TokenizerConfig {
-        tokenizer: TokenizerKind::Simple,
-        language: "en".to_string(),
-        jieba_search_mode: false,
-        stop_words: vec!["blue".into(), "red".into(), "blue".into()],
-        ..TokenizerConfig::default()
-    };
-    assert!(reader.has_compatible_tokenizer(&expected));
-    expected.language = "french".to_string();
-    assert!(!reader.has_compatible_tokenizer(&expected));
-    expected.language = "en".to_string();
-    expected.lower_case = false;
-    assert!(!reader.has_compatible_tokenizer(&expected));
-    expected.lower_case = true;
-    expected.stop_words.clear();
-    assert!(!reader.has_compatible_tokenizer(&expected));
-
-    let mut ngram = TokenizerConfig {
-        tokenizer: TokenizerKind::Ngram,
-        stem: false,
-        remove_stop_words: false,
-        ..TokenizerConfig::default()
-    };
-    let bytes = build_index_with_config(FullTextIndexConfig::new().tokenizer(ngram.clone()))?;
-    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
-    ngram.language = "french".to_string();
-    assert!(reader.has_compatible_tokenizer(&ngram));
-    ngram.ngram_min_gram = 2;
-    assert!(!reader.has_compatible_tokenizer(&ngram));
-    Ok(())
-}
-
-#[test]
 fn tokenizer_rejects_conflicting_aliases() -> anyhow::Result<()> {
     let mut options = HashMap::from([
         ("tokenizer".to_string(), "simple".to_string()),

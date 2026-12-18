@@ -60,12 +60,6 @@ public final class FullTextIndexReader implements AutoCloseable {
         return FullTextNative.filter(requireOpen(), Objects.requireNonNull(query, "query"));
     }
 
-    /** Compare a flat JSON object of writer options with this index's term analysis settings. */
-    public boolean hasCompatibleTokenizer(String options) {
-        return FullTextNative.hasCompatibleTokenizer(
-                requireOpen(), Objects.requireNonNull(options, "options"));
-    }
-
     /** Match plain query text against an unindexed value using the writer's analysis options. */
     public static boolean matches(String text, String query, boolean all, String options) {
         return FullTextNative.matches(

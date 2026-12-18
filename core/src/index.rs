@@ -25,7 +25,7 @@ use crate::tokenizer::icu::IcuTokenizer;
 use crate::tokenizer::{TokenizerConfig, TokenizerKind};
 use levenshtein_automata::{Distance, LevenshteinAutomatonBuilder, DFA, SINK_STATE};
 use roaring::RoaringTreemap;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -281,40 +281,6 @@ impl<R: SeekRead + 'static> FullTextIndexReader<R> {
 
     pub fn metadata(&self) -> &FullTextIndexMetadata {
         &self.metadata
-    }
-
-    /// Whether the index and the row matcher use the same term analysis.
-    /// Term predicates ignore positions and settings for other tokenizers.
-    pub fn has_compatible_tokenizer(&self, expected: &TokenizerConfig) -> bool {
-        use TokenizerKind::{Default, Jieba, Ngram, Simple};
-
-        let actual = &self.metadata.config.tokenizer;
-        let same_tokenizer = match (&actual.tokenizer, &expected.tokenizer) {
-            (Default | Simple, Default | Simple) => true,
-            (Jieba, Jieba) => actual.jieba_search_mode == expected.jieba_search_mode,
-            (Ngram, Ngram) => {
-                actual.ngram_min_gram == expected.ngram_min_gram
-                    && actual.ngram_max_gram == expected.ngram_max_gram
-                    && actual.ngram_prefix_only == expected.ngram_prefix_only
-            }
-            (left, right) => left == right,
-        };
-        let same_language = (!actual.stem && !actual.remove_stop_words)
-            || actual.language == expected.language
-            || matches!(
-                (parse_language(&actual.language), parse_language(&expected.language)),
-                (Ok(left), Ok(right)) if left == right
-            );
-        same_tokenizer
-            && same_language
-            && actual.lower_case == expected.lower_case
-            && actual.max_token_length == expected.max_token_length
-            && actual.ascii_folding == expected.ascii_folding
-            && actual.stem == expected.stem
-            && actual.remove_stop_words == expected.remove_stop_words
-            && (actual.stop_words == expected.stop_words
-                || actual.stop_words.iter().collect::<HashSet<_>>()
-                    == expected.stop_words.iter().collect())
     }
 
     pub fn read_metrics(&self) -> FullTextReadMetrics {

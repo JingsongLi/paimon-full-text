@@ -125,9 +125,8 @@ Phrase queries use the same `slop` semantics as `search`, including inside
 Boolean clauses.
 
 For scalar predicates, `FullTextIndexReader.matches(text, query, all, options)`
-accepts plain query text and a flat JSON object of tokenizer options. Use
-`hasCompatibleTokenizer(options)` before substituting an index lookup for row
-evaluation. This check ignores positions and options for inactive tokenizers.
+accepts plain query text and a flat JSON object of tokenizer options. Use the
+same analysis settings for indexing and row evaluation.
 Jieba ignores whitespace-only tokens in term queries, so `超时 重试` searches
 for the two words. Phrase queries retain their original positions.
 

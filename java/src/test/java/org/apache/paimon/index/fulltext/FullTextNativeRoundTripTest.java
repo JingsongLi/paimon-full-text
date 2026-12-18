@@ -107,15 +107,6 @@ public class FullTextNativeRoundTripTest {
         byte[] bytes = output.toByteArray();
         try (FullTextIndexReader reader = new FullTextIndexReader(
                 (pos, buf, off, len) -> preadBytes(bytes, pos, buf, off, len))) {
-            assertTrue(reader.hasCompatibleTokenizer(options));
-            assertTrue(
-                    reader.hasCompatibleTokenizer(
-                            "{\"tokenizer\":\"jieba\",\"jieba.ordinal-position\":\"false\","
-                                    + "\"with-position\":\"false\",\"ngram.min-gram\":\"2\"}"));
-            assertFalse(
-                    reader.hasCompatibleTokenizer(
-                            "{\"tokenizer\":\"jieba\",\"jieba.search-mode\":\"false\"}"));
-            assertFalse(reader.hasCompatibleTokenizer("{}"));
             byte[] hits = reader.filter(matchQuery("超时 重试", "text"));
             assertEquals(2, reader.search(matchQuery("服务", "text"), 10, hits).size());
         }

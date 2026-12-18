@@ -127,8 +127,6 @@ final class FullTextNative {
 
     static native byte[] filter(long readerPtr, String query);
 
-    static native boolean hasCompatibleTokenizer(long readerPtr, String options);
-
     static native boolean matches(String text, String query, boolean all, String options);
 
     static native FullTextSearchResult searchWithRoaringFilter(
