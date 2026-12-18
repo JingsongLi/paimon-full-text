@@ -17,7 +17,7 @@
 
 use crate::error::{FtIndexError, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) mod icu;
 
@@ -79,7 +79,7 @@ impl Default for TokenizerConfig {
 impl TokenizerConfig {
     pub fn from_options(options: &HashMap<String, String>) -> Result<Self> {
         let mut config = Self::default();
-        let mut seen = HashMap::new();
+        let mut seen = HashSet::new();
         for (raw_key, value) in options {
             let key = raw_key
                 .strip_prefix("fulltext.")
@@ -87,6 +87,9 @@ impl TokenizerConfig {
                 .unwrap_or(raw_key.as_str());
             let normalized = normalize_option_key(key);
             let key = normalized.as_str();
+            // Only an alias can overwrite a previously parsed option. Compare
+            // the typed values so casing and whitespace follow each parser.
+            let previous = seen.contains(key).then(|| config.clone());
             match key {
                 "tokenizer" => {
                     config.tokenizer = parse_tokenizer(value)?;
@@ -137,12 +140,10 @@ impl TokenizerConfig {
                 }
                 _ => continue,
             }
-            if seen
-                .insert(normalized, value)
-                .is_some_and(|old| old != value)
-            {
+            if previous.is_some_and(|old| old != config) {
                 return invalid(raw_key, "conflicting values for the same tokenizer option");
             }
+            seen.insert(normalized);
         }
         config.validate()?;
         Ok(config)

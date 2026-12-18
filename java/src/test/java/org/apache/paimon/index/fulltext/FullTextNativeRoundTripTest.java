@@ -101,18 +101,28 @@ public class FullTextNativeRoundTripTest {
                 FullTextIndexWriter.create(Collections.singletonMap("tokenizer", "jieba"))) {
             writer.addDocument(4L, "服务超时");
             writer.addDocument(17L, "服务重试");
+            writer.addDocument(21L, "服务 正常");
             writer.writeIndex(output::write);
         }
         byte[] bytes = output.toByteArray();
         try (FullTextIndexReader reader = new FullTextIndexReader(
                 (pos, buf, off, len) -> preadBytes(bytes, pos, buf, off, len))) {
             assertTrue(reader.hasCompatibleTokenizer(options));
+            assertTrue(
+                    reader.hasCompatibleTokenizer(
+                            "{\"tokenizer\":\"jieba\",\"jieba.ordinal-position\":\"false\","
+                                    + "\"with-position\":\"false\",\"ngram.min-gram\":\"2\"}"));
+            assertFalse(
+                    reader.hasCompatibleTokenizer(
+                            "{\"tokenizer\":\"jieba\",\"jieba.search-mode\":\"false\"}"));
             assertFalse(reader.hasCompatibleTokenizer("{}"));
             byte[] hits = reader.filter(matchQuery("超时 重试", "text"));
             assertEquals(2, reader.search(matchQuery("服务", "text"), 10, hits).size());
         }
         assertTrue(FullTextIndexReader.matches("服务超时", "超时 重试", false, options));
         assertFalse(FullTextIndexReader.matches("服务超时", "超时 重试", true, options));
+        assertTrue(FullTextIndexReader.matches("服务超时重试", "超时 重试", true, options));
+        assertFalse(FullTextIndexReader.matches("服务 正常", "超时 重试", false, options));
         assertFalse(FullTextIndexReader.matches("服务超时", "超时 重试", false, "{}"));
     }
 

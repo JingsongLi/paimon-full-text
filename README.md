@@ -119,14 +119,21 @@ let result = reader.search(r#"{"match":{"query":"paimon","column":"text"}}"#, 10
 let rows = reader.filter(r#"{"match":{"query":"paimon lake","operator":"Or"}}"#)?;
 ```
 
-`filter` returns every matching row ID in a `RoaringTreemap` without scoring
+`filter` returns every matching row ID in a `RoaringTreemap` without ranking
 or a limit. Java's `FullTextIndexReader.filter` returns its serialized bytes.
+Phrase queries use the same `slop` semantics as `search`, including inside
+Boolean clauses.
+
 For scalar predicates, `FullTextIndexReader.matches(text, query, all, options)`
 accepts plain query text and a flat JSON object of tokenizer options. Use
 `hasCompatibleTokenizer(options)` before substituting an index lookup for row
-evaluation. Term matching ignores stored positions. Like the postings writer,
-the row matcher skips document terms larger than Tantivy's `MAX_TOKEN_LEN` in
-UTF-8 bytes. Tokenizer option aliases with conflicting values are rejected.
+evaluation. This check ignores positions and options for inactive tokenizers.
+Jieba ignores whitespace-only tokens in term queries, so `超时 重试` searches
+for the two words. Phrase queries retain their original positions.
+
+Like the postings writer, the row matcher skips document terms larger than
+Tantivy's `MAX_TOKEN_LEN` in UTF-8 bytes. Tokenizer option aliases must agree
+after parsing. For example, `stem=false` and `fulltext.stem=FALSE` agree.
 
 Multi-field indexes can be configured with named fields:
 

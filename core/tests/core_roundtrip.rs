@@ -74,6 +74,20 @@ fn match_query_and(terms: &str, column: &str) -> String {
     .to_string()
 }
 
+fn assert_search_and_filter(
+    reader: &FullTextIndexReader<SliceReader>,
+    query: &str,
+    expected: &[i64],
+) -> anyhow::Result<()> {
+    let mut ranked = reader.search(query, 10)?.row_ids;
+    ranked.sort_unstable();
+    assert_eq!(ranked, expected, "search: {query}");
+    let rows = reader.filter(query)?;
+    let expected_rows = expected.iter().map(|&id| id as u64).collect();
+    assert_eq!(rows, expected_rows, "filter: {query}");
+    Ok(())
+}
+
 #[test]
 fn unscored_filter_matches_row_evaluation() -> anyhow::Result<()> {
     let config = FullTextIndexConfig::new().with_positions(false);
@@ -641,6 +655,31 @@ fn phrase_query_uses_positions() -> anyhow::Result<()> {
 }
 
 #[test]
+fn filter_applies_slop_across_the_whole_phrase() -> anyhow::Result<()> {
+    let mut writer = FullTextIndexWriter::new(FullTextIndexConfig::new())?;
+    writer.add_document(1, "red blue green")?;
+    writer.add_document(2, "red fast blue green")?;
+    writer.add_document(3, "red fast blue slow green")?;
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes))?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+
+    let phrase = serde_json::json!({"match_phrase": {"query": "red blue green", "slop": 1}});
+    let exclude = serde_json::json!({"boolean": {
+        "must": [{"match": {"query": "red"}}],
+        "must_not": [phrase]
+    }});
+    let nested = serde_json::json!({"boost": {
+        "positive": {"boolean": {"queries": [["Must", phrase]]}},
+        "negative": {"match": {"query": "fast"}}
+    }});
+    assert_search_and_filter(&reader, &phrase.to_string(), &[1, 2])?;
+    assert_search_and_filter(&reader, &exclude.to_string(), &[3])?;
+    assert_search_and_filter(&reader, &nested.to_string(), &[1, 2])?;
+    Ok(())
+}
+
+#[test]
 fn phrase_query_rejects_index_without_positions() -> anyhow::Result<()> {
     let bytes = build_index_with_config(FullTextIndexConfig::new().with_positions(false))?;
     let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
@@ -673,6 +712,46 @@ fn jieba_tokenizer_searches_chinese_terms() -> anyhow::Result<()> {
 }
 
 #[test]
+fn jieba_term_queries_ignore_whitespace_tokens() -> anyhow::Result<()> {
+    let config = FullTextIndexConfig::new().tokenizer(TokenizerConfig {
+        tokenizer: TokenizerKind::Jieba,
+        ..TokenizerConfig::default()
+    });
+    let mut writer = FullTextIndexWriter::new(config.clone())?;
+    let docs = ["服务超时", "支付 成功", "服务超时重试", "超时 重试"];
+    for (id, text) in docs.iter().enumerate() {
+        writer.add_document(id as i64, *text)?;
+    }
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes))?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+
+    for (terms, any, all) in [
+        ("超时 重试", vec![0, 2, 3], vec![2, 3]),
+        (" \t\u{3000}", vec![], vec![]),
+    ] {
+        let mut matcher = FullTextMatcher::new(&config.tokenizer, terms)?;
+        for (require_all, expected) in [(false, any), (true, all)] {
+            let query = if require_all {
+                match_query_and(terms, "text")
+            } else {
+                match_query_without_column(terms)
+            };
+            assert_search_and_filter(&reader, &query, &expected)?;
+            for (id, text) in docs.iter().enumerate() {
+                assert_eq!(
+                    matcher.matches(text, require_all),
+                    expected.contains(&(id as i64)),
+                    "query {query}, text {text}"
+                );
+            }
+        }
+    }
+    assert_search_and_filter(&reader, &phrase_query("超时 重试", "text"), &[3])?;
+    Ok(())
+}
+
+#[test]
 fn jieba_tokenizer_supports_chinese_phrase_queries() -> anyhow::Result<()> {
     let config = FullTextIndexConfig::new().tokenizer(TokenizerConfig {
         tokenizer: TokenizerKind::Jieba,
@@ -695,6 +774,45 @@ fn jieba_tokenizer_supports_chinese_phrase_queries() -> anyhow::Result<()> {
 }
 
 #[test]
+fn term_compatibility_checks_active_tokenizer_settings() -> anyhow::Result<()> {
+    let config = FullTextIndexConfig::new().tokenizer(TokenizerConfig {
+        stop_words: vec!["red".into(), "blue".into()],
+        ..TokenizerConfig::default()
+    });
+    let reader = FullTextIndexReader::open(SliceReader::new(build_index_with_config(config)?))?;
+    let mut expected = TokenizerConfig {
+        tokenizer: TokenizerKind::Simple,
+        language: "en".to_string(),
+        jieba_search_mode: false,
+        stop_words: vec!["blue".into(), "red".into(), "blue".into()],
+        ..TokenizerConfig::default()
+    };
+    assert!(reader.has_compatible_tokenizer(&expected));
+    expected.language = "french".to_string();
+    assert!(!reader.has_compatible_tokenizer(&expected));
+    expected.language = "en".to_string();
+    expected.lower_case = false;
+    assert!(!reader.has_compatible_tokenizer(&expected));
+    expected.lower_case = true;
+    expected.stop_words.clear();
+    assert!(!reader.has_compatible_tokenizer(&expected));
+
+    let mut ngram = TokenizerConfig {
+        tokenizer: TokenizerKind::Ngram,
+        stem: false,
+        remove_stop_words: false,
+        ..TokenizerConfig::default()
+    };
+    let bytes = build_index_with_config(FullTextIndexConfig::new().tokenizer(ngram.clone()))?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+    ngram.language = "french".to_string();
+    assert!(reader.has_compatible_tokenizer(&ngram));
+    ngram.ngram_min_gram = 2;
+    assert!(!reader.has_compatible_tokenizer(&ngram));
+    Ok(())
+}
+
+#[test]
 fn tokenizer_rejects_conflicting_aliases() -> anyhow::Result<()> {
     let mut options = HashMap::from([
         ("tokenizer".to_string(), "simple".to_string()),
@@ -712,6 +830,23 @@ fn tokenizer_rejects_conflicting_aliases() -> anyhow::Result<()> {
         "true".to_string(),
     );
     assert!(TokenizerConfig::from_options(&options).is_err());
+    Ok(())
+}
+
+#[test]
+fn tokenizer_compares_parsed_alias_values() -> anyhow::Result<()> {
+    let options = HashMap::from([
+        ("tokenizer".to_string(), "raw".to_string()),
+        ("fulltext.TOKENIZER".to_string(), "RAW".to_string()),
+        ("stem".to_string(), "false".to_string()),
+        ("tantivy.stem".to_string(), "FALSE".to_string()),
+        ("max-token-length".to_string(), "40".to_string()),
+        ("fulltext.max-token-length".to_string(), " 40 ".to_string()),
+    ]);
+    let config = TokenizerConfig::from_options(&options)?;
+    assert_eq!(config.tokenizer, TokenizerKind::Raw);
+    assert!(!config.stem);
+    assert_eq!(config.max_token_length, 40);
     Ok(())
 }
 

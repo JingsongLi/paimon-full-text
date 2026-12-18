@@ -296,11 +296,8 @@ pub extern "system" fn Java_org_apache_paimon_index_fulltext_FullTextNative_hasC
     let result: Result<bool, String> = (|| {
         let reader = handle_ref::<ReaderHandle>(reader_ptr, "reader")?;
         let options: String = env.get_string(&options).map_err(|e| e.to_string())?.into();
-        let actual = &reader.inner.metadata().config.tokenizer;
-        let mut expected = tokenizer_config(&options)?;
-        // Term predicates never use positions.
-        expected.with_position = actual.with_position;
-        Ok(expected == *actual)
+        let expected = tokenizer_config(&options)?;
+        Ok(reader.inner.has_compatible_tokenizer(&expected))
     })();
     result
         .map(u8::from)

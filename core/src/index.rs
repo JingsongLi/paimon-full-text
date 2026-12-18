@@ -25,7 +25,7 @@ use crate::tokenizer::icu::IcuTokenizer;
 use crate::tokenizer::{TokenizerConfig, TokenizerKind};
 use levenshtein_automata::{Distance, LevenshteinAutomatonBuilder, DFA, SINK_STATE};
 use roaring::RoaringTreemap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,8 +68,8 @@ impl FullTextMatcher {
         config.validate()?;
         let mut analyzer = build_text_analyzer(config)?;
         let mut terms = HashMap::new();
-        analyzer.token_stream(query).process(&mut |token| {
-            terms.insert(token.text.clone(), false);
+        for_each_query_term(&mut analyzer, config, query, |term| {
+            terms.insert(term, false);
         });
         Ok(Self { analyzer, terms })
     }
@@ -283,6 +283,40 @@ impl<R: SeekRead + 'static> FullTextIndexReader<R> {
         &self.metadata
     }
 
+    /// Whether the index and the row matcher use the same term analysis.
+    /// Term predicates ignore positions and settings for other tokenizers.
+    pub fn has_compatible_tokenizer(&self, expected: &TokenizerConfig) -> bool {
+        use TokenizerKind::{Default, Jieba, Ngram, Simple};
+
+        let actual = &self.metadata.config.tokenizer;
+        let same_tokenizer = match (&actual.tokenizer, &expected.tokenizer) {
+            (Default | Simple, Default | Simple) => true,
+            (Jieba, Jieba) => actual.jieba_search_mode == expected.jieba_search_mode,
+            (Ngram, Ngram) => {
+                actual.ngram_min_gram == expected.ngram_min_gram
+                    && actual.ngram_max_gram == expected.ngram_max_gram
+                    && actual.ngram_prefix_only == expected.ngram_prefix_only
+            }
+            (left, right) => left == right,
+        };
+        let same_language = (!actual.stem && !actual.remove_stop_words)
+            || actual.language == expected.language
+            || matches!(
+                (parse_language(&actual.language), parse_language(&expected.language)),
+                (Ok(left), Ok(right)) if left == right
+            );
+        same_tokenizer
+            && same_language
+            && actual.lower_case == expected.lower_case
+            && actual.max_token_length == expected.max_token_length
+            && actual.ascii_folding == expected.ascii_folding
+            && actual.stem == expected.stem
+            && actual.remove_stop_words == expected.remove_stop_words
+            && (actual.stop_words == expected.stop_words
+                || actual.stop_words.iter().collect::<HashSet<_>>()
+                    == expected.stop_words.iter().collect())
+    }
+
     pub fn read_metrics(&self) -> FullTextReadMetrics {
         self.read_metrics.snapshot()
     }
@@ -296,12 +330,20 @@ impl<R: SeekRead + 'static> FullTextIndexReader<R> {
         self.search_with_filter(query, limit, None)
     }
 
-    /// All live matching row IDs, without scoring, ranking, or a hit limit.
+    /// All live matching row IDs, without ranking or a hit limit.
     pub fn filter(&self, query: &str) -> Result<RoaringTreemap> {
         let searcher = self.searcher()?;
         let config = &self.metadata.config;
-        let query = build_query(&self.index, config, &QuerySpec::from_json(query)?)?;
-        let weight = query.weight(EnableScoring::disabled_from_searcher(&searcher))?;
+        let spec = QuerySpec::from_json(query)?;
+        let query = build_query(&self.index, config, &spec)?;
+        // Tantivy 0.26's phrase_exists ignores slop consumed by earlier terms.
+        // Use its phrase-counting path for slop, still collecting only doc IDs.
+        let scoring = if spec.needs_phrase_count() {
+            EnableScoring::enabled_from_searcher(&searcher)
+        } else {
+            EnableScoring::disabled_from_searcher(&searcher)
+        };
+        let weight = query.weight(scoring)?;
         let mut rows = RoaringTreemap::new();
         for segment in searcher.segment_readers() {
             let ids = segment
@@ -913,9 +955,25 @@ fn analyze_terms(index: &Index, config: &FullTextIndexConfig, terms: &str) -> Re
         FtIndexError::InvalidQuery(format!("tokenizer '{tokenizer_name}' is not registered"))
     })?;
     let mut tokens = Vec::new();
-    let mut token_stream = analyzer.token_stream(terms);
-    token_stream.process(&mut |token| tokens.push(token.text.clone()));
+    for_each_query_term(&mut analyzer, &config.tokenizer, terms, |term| {
+        tokens.push(term)
+    });
     Ok(tokens)
+}
+
+fn for_each_query_term(
+    analyzer: &mut TextAnalyzer,
+    config: &TokenizerConfig,
+    query: &str,
+    mut emit: impl FnMut(String),
+) {
+    // Jieba emits separators as tokens. Ignore whitespace in term queries
+    // without changing indexed positions or phrase analysis.
+    analyzer.token_stream(query).process(&mut |token| {
+        if config.tokenizer != TokenizerKind::Jieba || !token.text.trim().is_empty() {
+            emit(token.text.clone());
+        }
+    });
 }
 
 fn build_token_query(
