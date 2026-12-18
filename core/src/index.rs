@@ -39,6 +39,7 @@ use tantivy::schema::{IndexRecordOption, NumericOptions, Schema, TextFieldIndexi
 use tantivy::tokenizer::{
     AsciiFoldingFilter, Language, LowerCaser, NgramTokenizer, RawTokenizer, RemoveLongFilter,
     SimpleTokenizer, Stemmer, StopWordFilter, TextAnalyzer, TokenStream, WhitespaceTokenizer,
+    MAX_TOKEN_LEN,
 };
 use tantivy::{
     DocId, DocSet, Index, IndexWriter, Score, SegmentReader, TantivyDocument, Term, TERMINATED,
@@ -53,6 +54,59 @@ const INDEX_WRITER_MEMORY_BUDGET_BYTES: usize = 50_000_000;
 pub struct FullTextSearchResult {
     pub row_ids: Vec<i64>,
     pub scores: Vec<f32>,
+}
+
+/// Compiled term predicate for rows outside index coverage. Both sides use the
+/// index writer's analyzer, including normalization and stop-word removal.
+pub struct FullTextMatcher {
+    analyzer: TextAnalyzer,
+    terms: HashMap<String, bool>,
+}
+
+impl FullTextMatcher {
+    pub fn new(config: &TokenizerConfig, query: &str) -> Result<Self> {
+        config.validate()?;
+        let mut analyzer = build_text_analyzer(config)?;
+        let mut terms = HashMap::new();
+        analyzer.token_stream(query).process(&mut |token| {
+            terms.insert(token.text.clone(), false);
+        });
+        Ok(Self { analyzer, terms })
+    }
+
+    pub fn matches(&mut self, text: &str, all: bool) -> bool {
+        if self.terms.is_empty() {
+            return false;
+        }
+        let mut remaining = self.terms.len();
+        if all {
+            for seen in self.terms.values_mut() {
+                *seen = false;
+            }
+        }
+        let mut stream = self.analyzer.token_stream(text);
+        while stream.advance() {
+            // Tantivy skips oversized document terms when writing postings. Keep query
+            // terms intact so an unindexable term still prevents a match-all hit.
+            let text = &stream.token().text;
+            if text.len() > MAX_TOKEN_LEN {
+                continue;
+            }
+            if let Some(seen) = self.terms.get_mut(text) {
+                if !all {
+                    return true;
+                }
+                if !*seen {
+                    *seen = true;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 pub struct FullTextIndexWriter {
@@ -240,6 +294,29 @@ impl<R: SeekRead + 'static> FullTextIndexReader<R> {
 
     pub fn search<Q: AsRef<str>>(&self, query: Q, limit: usize) -> Result<FullTextSearchResult> {
         self.search_with_filter(query, limit, None)
+    }
+
+    /// All live matching row IDs, without scoring, ranking, or a hit limit.
+    pub fn filter(&self, query: &str) -> Result<RoaringTreemap> {
+        let searcher = self.searcher()?;
+        let config = &self.metadata.config;
+        let query = build_query(&self.index, config, &QuerySpec::from_json(query)?)?;
+        let weight = query.weight(EnableScoring::disabled_from_searcher(&searcher))?;
+        let mut rows = RoaringTreemap::new();
+        for segment in searcher.segment_readers() {
+            let ids = segment
+                .fast_fields()
+                .u64(&config.row_id_field)?
+                .first_or_default_col(0);
+            weight.for_each_no_score(segment, &mut |docs| {
+                for &doc in docs {
+                    if !segment.is_deleted(doc) {
+                        rows.insert(ids.get_val(doc));
+                    }
+                }
+            })?;
+        }
+        Ok(rows)
     }
 
     pub fn search_with_roaring_filter<Q: AsRef<str>>(

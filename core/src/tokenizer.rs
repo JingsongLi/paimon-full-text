@@ -79,13 +79,15 @@ impl Default for TokenizerConfig {
 impl TokenizerConfig {
     pub fn from_options(options: &HashMap<String, String>) -> Result<Self> {
         let mut config = Self::default();
+        let mut seen = HashMap::new();
         for (raw_key, value) in options {
             let key = raw_key
                 .strip_prefix("fulltext.")
                 .or_else(|| raw_key.strip_prefix("tantivy."))
                 .unwrap_or(raw_key.as_str());
-            let key = normalize_option_key(key);
-            match key.as_str() {
+            let normalized = normalize_option_key(key);
+            let key = normalized.as_str();
+            match key {
                 "tokenizer" => {
                     config.tokenizer = parse_tokenizer(value)?;
                 }
@@ -101,7 +103,7 @@ impl TokenizerConfig {
                 "jieba.search-mode" => {
                     config.jieba_search_mode = parse_bool(key, value)?;
                 }
-                "jieba.ordinal-position" | "jieba.ordinal-position-mode" => {
+                "jieba.ordinal-position" => {
                     config.jieba_ordinal_position = parse_bool(key, value)?;
                 }
                 "lower-case" => {
@@ -133,7 +135,13 @@ impl TokenizerConfig {
                 "with-position" => {
                     config.with_position = parse_bool(key, value)?;
                 }
-                _ => {}
+                _ => continue,
+            }
+            if seen
+                .insert(normalized, value)
+                .is_some_and(|old| old != value)
+            {
+                return invalid(raw_key, "conflicting values for the same tokenizer option");
             }
         }
         config.validate()?;
@@ -179,7 +187,12 @@ fn parse_tokenizer(value: &str) -> Result<TokenizerKind> {
 }
 
 fn normalize_option_key(key: &str) -> String {
-    key.trim().to_lowercase()
+    let key = key.trim().to_lowercase();
+    if key == "jieba.ordinal-position-mode" {
+        "jieba.ordinal-position".to_string()
+    } else {
+        key
+    }
 }
 
 fn parse_usize(key: impl Into<String>, value: &str) -> Result<usize> {

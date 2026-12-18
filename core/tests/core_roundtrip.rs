@@ -19,7 +19,7 @@ use paimon_ftindex_core::io::{PosWriter, ReadRequest, SeekRead, SeekWrite, Slice
 use paimon_ftindex_core::storage::{read_header, write_envelope, ArchiveFileEntry, IndexHeader};
 use paimon_ftindex_core::{
     FullTextIndexConfig, FullTextIndexMetadata, FullTextIndexReader, FullTextIndexWriter,
-    TokenizerConfig, TokenizerKind,
+    FullTextMatcher, TokenizerConfig, TokenizerKind,
 };
 use roaring::RoaringTreemap;
 use std::collections::HashMap;
@@ -72,6 +72,95 @@ fn match_query_and(terms: &str, column: &str) -> String {
         }
     })
     .to_string()
+}
+
+#[test]
+fn unscored_filter_matches_row_evaluation() -> anyhow::Result<()> {
+    let config = FullTextIndexConfig::new().with_positions(false);
+    let mut writer = FullTextIndexWriter::new(config.clone())?;
+    let docs = [
+        "Paimon search",
+        "searches search",
+        "paimon",
+        "",
+        "unrelated",
+    ];
+    let base = 1_i64 << 35;
+    for (i, text) in docs.iter().enumerate() {
+        writer.add_document(base + i as i64, *text)?;
+    }
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes))?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+    for terms in ["Paimon search search", "search", "the", ""] {
+        let mut matcher = FullTextMatcher::new(&config.tokenizer, terms)?;
+        for all in [true, false] {
+            let query = if all {
+                match_query_and(terms, "text")
+            } else {
+                match_query_without_column(terms)
+            };
+            let hits = reader.filter(&query)?;
+            let expected: RoaringTreemap = docs
+                .iter()
+                .enumerate()
+                .filter(|(_, text)| matcher.matches(text, all))
+                .map(|(i, _)| base as u64 + i as u64)
+                .collect();
+            assert_eq!(hits, expected);
+        }
+    }
+    assert_eq!(
+        reader
+            .filter(&match_query_without_column("paimon search"))?
+            .len(),
+        3
+    );
+    assert!(reader.filter("not json").is_err());
+    Ok(())
+}
+
+#[test]
+fn row_match_respects_the_postings_token_byte_limit() -> anyhow::Result<()> {
+    use tantivy::tokenizer::MAX_TOKEN_LEN;
+
+    let config = FullTextIndexConfig::new().tokenizer(TokenizerConfig {
+        tokenizer: TokenizerKind::Whitespace,
+        max_token_length: MAX_TOKEN_LEN + 10,
+        stem: false,
+        ascii_folding: false,
+        ..TokenizerConfig::default()
+    });
+    let boundary = "x".repeat(MAX_TOKEN_LEN);
+    let oversized = format!("{}超", "y".repeat(MAX_TOKEN_LEN - 2));
+    let mixed = format!("short {oversized}");
+    let doc = format!("{boundary} {mixed}");
+    let mut writer = FullTextIndexWriter::new(config.clone())?;
+    writer.add_document(0, &doc)?;
+    let mut bytes = Vec::new();
+    writer.write(&mut PosWriter::new(&mut bytes))?;
+    let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
+
+    for (terms, any, all) in [
+        (boundary, true, true),
+        (oversized, false, false),
+        (mixed, true, false),
+    ] {
+        let mut matcher = FullTextMatcher::new(&config.tokenizer, &terms)?;
+        assert_eq!(
+            reader
+                .filter(&match_query_without_column(&terms))?
+                .contains(0),
+            any
+        );
+        assert_eq!(
+            reader.filter(&match_query_and(&terms, "text"))?.contains(0),
+            all
+        );
+        assert_eq!(matcher.matches(&doc, false), any);
+        assert_eq!(matcher.matches(&doc, true), all);
+    }
+    Ok(())
 }
 
 fn fuzzy_match_query(
@@ -602,6 +691,27 @@ fn jieba_tokenizer_supports_chinese_phrase_queries() -> anyhow::Result<()> {
     let result = reader.search(phrase_query("北京大学", "text"), 10)?;
 
     assert_eq!(result.row_ids, vec![30]);
+    Ok(())
+}
+
+#[test]
+fn tokenizer_rejects_conflicting_aliases() -> anyhow::Result<()> {
+    let mut options = HashMap::from([
+        ("tokenizer".to_string(), "simple".to_string()),
+        ("fulltext.TOKENIZER".to_string(), "raw".to_string()),
+    ]);
+    assert!(TokenizerConfig::from_options(&options).is_err());
+    options.insert("tokenizer".to_string(), "raw".to_string());
+    assert_eq!(
+        TokenizerConfig::from_options(&options)?.tokenizer,
+        TokenizerKind::Raw
+    );
+    options.insert("jieba.ordinal-position".to_string(), "false".to_string());
+    options.insert(
+        "jieba.ordinal-position-mode".to_string(),
+        "true".to_string(),
+    );
+    assert!(TokenizerConfig::from_options(&options).is_err());
     Ok(())
 }
 

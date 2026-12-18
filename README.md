@@ -86,6 +86,21 @@ mvn -q -f java/pom.xml test
 PYTHONPATH=python python3 -m pytest -q python/tests
 ```
 
+### Local Java integration
+
+To test a Paimon checkout against the local JNI changes, install the Java
+artifact and point the driver and workers at the matching native library.
+For example, on Linux run the following commands from this repository.
+
+```bash
+cargo build --locked --release -p paimon-ftindex-jni
+export PAIMON_FTINDEX_JNI_LIB_PATH="$PWD/target/release/libpaimon_ftindex_jni.so"
+mvn -f java/pom.xml clean install
+```
+
+On macOS use `libpaimon_ftindex_jni.dylib`. The release workflow bundles
+the native libraries in the JAR for supported platforms.
+
 ## Rust Example
 
 ```rust
@@ -101,7 +116,17 @@ writer.write(&mut PosWriter::new(&mut bytes))?;
 let reader = FullTextIndexReader::open(SliceReader::new(bytes))?;
 reader.prewarm()?;
 let result = reader.search(r#"{"match":{"query":"paimon","column":"text"}}"#, 10)?;
+let rows = reader.filter(r#"{"match":{"query":"paimon lake","operator":"Or"}}"#)?;
 ```
+
+`filter` returns every matching row ID in a `RoaringTreemap` without scoring
+or a limit. Java's `FullTextIndexReader.filter` returns its serialized bytes.
+For scalar predicates, `FullTextIndexReader.matches(text, query, all, options)`
+accepts plain query text and a flat JSON object of tokenizer options. Use
+`hasCompatibleTokenizer(options)` before substituting an index lookup for row
+evaluation. Term matching ignores stored positions. Like the postings writer,
+the row matcher skips document terms larger than Tantivy's `MAX_TOKEN_LEN` in
+UTF-8 bytes. Tokenizer option aliases with conflicting values are rejected.
 
 Multi-field indexes can be configured with named fields:
 
